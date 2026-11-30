@@ -1978,3 +1978,1607 @@ iptables -t nat -S POSTROUTING
 *Gendou — tersisa satu rule MASQUERADE dan counter bertambah*
 
 **Router tempat alamat sumber diterjemahkan:** setelah diperbaiki, hanya **Gendou** (rule `MASQUERADE` pada `eth0`). Misato tidak boleh menerjemahkan karena ia hanya meneruskan paket ke Gendou.
+
+## Soal 11 — Magi-Casper Menolak Ping Masuk
+
+### Maksud soal dan tugas
+
+Casper tidak boleh menjawab **ICMP echo-request yang masuk** dari node mana pun, termasuk tetangga satu subnet. Pembatasan ini hanya menyangkut ping **ke Casper**, sehingga Casper tetap dapat mengirim ping **ke luar**. Layanan TCP port 5000 tetap hidup. Inti teknisnya adalah membedakan rantai `INPUT` (paket menuju Casper) dari `OUTPUT` (paket yang dikirim Casper).
+
+### Script konfigurasi di Magi-Casper
+
+**File:** `/root/magi-casper-firewall.sh`. file ini juga memuat perbaikan soal 12. Dengan demikian, script berikut menjaga larangan ping dan sekaligus hanya membuka koneksi baru TCP 5000 dari Unit-00.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+
+iptables -F INPUT
+iptables -F OUTPUT
+iptables -P INPUT DROP
+iptables -P OUTPUT ACCEPT
+
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -p tcp -s 10.90.4.68 --dport 5000 \
+  -m conntrack --ctstate NEW -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
+
+echo "[Casper] Firewall berhasil diperbaiki"
+iptables -S
+```
+
+**Menjalankan script:**
+
+```sh
+# Console Magi-Casper
+sh /root/magi-casper-firewall.sh
+iptables -S INPUT
+iptables -vnL INPUT --line-numbers
+ss -lntp | grep ':5000'
+```
+![alt text](<assets/Screenshot 2026-11-27 170726.png>)
+![alt text](assets/image.png)
+
+### Langkah pengujian 
+
+1. **Di Magi-Balthasar**, coba ping Casper (harus gagal):
+
+   ```sh
+   ping -c 4 10.90.4.58
+   ```
+![alt text](<assets/Screenshot 2026-11-27 170841.png>)
+
+2. **Di Lilith**, ulangi ping ke Casper (harus gagal):
+
+   ```sh
+   ping -c 4 10.90.4.58
+   ```
+![alt text](<assets/Screenshot 2026-11-27 170908.png>)
+
+3. **Di Magi-Casper**, pastikan ping keluar tetap berjalan:
+
+   ```sh
+   ping -c 4 10.90.4.59
+   ping -c 4 10.90.4.74
+   ```
+![alt text](<assets/Screenshot 2026-11-27 170802.png>)
+![alt text](<assets/Screenshot 2026-11-27 170819.png>)
+
+4. **Uji status layanan**, bukan hanya aksesnya. Di Casper periksa `LISTEN`, di Unit-00 uji port yang memang diizinkan (harus berhasil dan exit code:0):
+
+   ```sh
+   # Magi-Casper
+   ss -lntp | grep ':5000'
+
+   # Unit-00
+   nc -z -v -w 2 10.90.4.58 5000
+   echo "EXIT CODE: $?"
+   ```
+![alt text](<assets/Screenshot 2026-11-27 171204.png>)
+
+5. **Di Magi-Balthasar**, jika menguji TCP 5000 ke Casper (harus gagal dan exit code:1):
+
+   ```sh
+   nc -z -v -w 3 10.90.4.58 5000
+   echo "EXIT CODE: $?"
+   ```
+![alt text](<assets/Screenshot 2026-11-27 171719.png>)
+
+6. **Di Casper**, periksa paket yang ditolak:
+
+   ```sh
+   iptables -vnL INPUT --line-numbers
+   ```
+![alt text](<assets/Screenshot 2026-11-27 171840.png>)
+
+### Hasil yang diharapkan
+
+| Pengujian | Hasil benar |
+| --- | --- |
+| Balthasar → Casper, ICMP | `100% packet loss`, Casper tidak menjawab |
+| Lilith → Casper, ICMP | `100% packet loss` |
+| Casper → Balthasar, ICMP | Empat balasan, `0% packet loss` |
+| Casper → Lilith, ICMP | Empat balasan, `0% packet loss` |
+| `ss` di Casper | Port `:5000` dalam status `LISTEN` |
+| Unit-00 → Casper, TCP 5000 | Terhubung, `EXIT CODE: 0` |
+| Balthasar → Casper, TCP 5000 | Gagal, `EXIT CODE: 1` karena **kebijakan tambahan nomor 12**, bukan karena ping diblokir |
+| Counter `DROP icmptype 8` | Bertambah setelah ping masuk |
+
+**Penjelasan:** `iptables -A INPUT -p icmp --icmp-type echo-request -j DROP` mencegah Casper menerima permintaan ping. Namun balasan ping untuk permintaan Casper sendiri tetap dapat masuk karena aturan `ESTABLISHED,RELATED` berada lebih dahulu. **Tidak tepat menyimpulkan layanan port 5000 mati hanya karena Balthasar ditolak:** sumber yang diizinkan adalah Unit-00.
+
+---
+
+## Soal 12 — Memperbaiki Firewall Casper yang Disabotase
+
+### Maksud soal dan tugas
+
+Script `break_fw.sh` sengaja merusak konfigurasi Casper. Pemulihan harus mengembalikan akses keluar ke internet/DNS untuk memperbarui paket, menjaga kebijakan **`INPUT DROP`**, mengizinkan koneksi baru TCP 5000 **hanya dari Unit-00 `10.90.4.68`**, dan tetap menolak ping dari luar (soal 11). Jadi, mengubah semua policy menjadi `ACCEPT` bukan penyelesaian yang memenuhi ketentuan.
+
+### Script yang digunakan
+
+- **Sabotase:** `/root/break_fw.sh`, script penguji yang sudah disediakan di Magi-Casper, dieksekusi dengan `sh /root/break_fw.sh`.
+- **Pemulihan:** `/root/magi-casper-firewall.sh` yang tercantum lengkap pada **Soal 11**. Bagian penting:
+
+  ```sh
+  iptables -P INPUT DROP
+  iptables -P OUTPUT ACCEPT
+  iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  iptables -A INPUT -p tcp -s 10.90.4.68 --dport 5000 \
+    -m conntrack --ctstate NEW -j ACCEPT
+  iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
+  ```
+
+Pengaturan `OUTPUT ACCEPT` memungkinkan paket keluar, `ESTABLISHED,RELATED` mengizinkan paket balasan koneksi yang dibuka Casper sendiri. Rule TCP `NEW` hanya menerima Unit-00.
+
+### Langkah pengujian
+
+1. **Sabotase di Magi-Casper:**
+
+   ```sh
+   sh /root/break_fw.sh
+   ```
+![alt text](assets/image-1.png)
+
+2. **Buktikan kondisi rusak** dari Casper dan Unit-00 (harus gagal karena dirusak):
+
+   ```sh
+   # Casper
+   ping -c 4 8.8.8.8
+   apk update
+
+   # Unit-00
+   nc -z -v -w 3 10.90.4.58 5000
+   echo "EXIT CODE: $?"
+   ```
+![alt text](assets/image-2.png)
+![alt text](<assets/Screenshot 2026-11-27 173649.png>)
+
+3. **Perbaiki di Casper:**
+
+   ```sh
+   sh /root/magi-casper-firewall.sh
+   iptables -S INPUT
+   iptables -S OUTPUT
+   ```
+![alt text](<assets/Screenshot 2026-11-27 173818.png>)
+
+4. **Uji koneksi internet dan DNS dari Casper:**
+
+   ```sh
+   ping -c 4 8.8.8.8
+   nslookup dl-cdn.alpinelinux.org
+   apk update
+   ```
+![alt text](<assets/Screenshot 2026-11-27 173850.png>)
+
+5. **Periksa whitelist TCP 5000** dari dua node berbeda:
+
+   ```sh
+   # Unit-00 — harus berhasil
+   nc -z -v -w 3 10.90.4.58 5000
+   echo "EXIT CODE: $?"
+
+   # Magi-Balthasar — harus gagal
+   nc -z -v -w 3 10.90.4.58 5000
+   echo "EXIT CODE: $?"
+   ```
+![alt text](<assets/Screenshot 2026-11-27 173958.png>)
+![alt text](<assets/Screenshot 2026-11-27 174016.png>)
+
+
+### Hasil yang diharapkan
+
+- **Setelah sabotase:** ping internet, pembaruan paket, atau akses TCP Unit-00 terganggu. Pola persis kegagalannya bergantung isi `break_fw.sh` yang dijalankan.
+- **Setelah pemulihan:** `-P INPUT DROP`, `-P OUTPUT ACCEPT`, ada aturan `ESTABLISHED,RELATED`, satu `ACCEPT` baru dari `10.90.4.68` ke TCP 5000, dan larangan `icmp --icmp-type 8`.
+- Casper berhasil `ping 8.8.8.8` (`0% packet loss`), `nslookup` menghasilkan alamat IP, dan `apk update` berakhir sukses (misalnya `OK: ... distinct packages available`).
+- Unit-00 dapat mengakses TCP 5000 (`EXIT CODE: 0`), Balthasar tidak (`EXIT CODE: 1`).
+
+---
+
+## Soal 13 — Daftar Akses TCP Magi-Balthasar
+
+### Maksud soal dan tugas
+
+Balthasar melayani port TCP 5000 dan 5001, tetapi hanya **Magi-Casper serta empat anggota Pilot** yang boleh membuat koneksi baru ke kedua port tersebut. Node lain harus langsung ditolak memakai `REJECT --reject-with tcp-reset`, bukan hanya dibiarkan hingga timeout. Aktivitas Balthasar lainnya (misalnya ping internet) tidak boleh terhambat.
+
+**Pilot:** Unit-01 (`.66`), Unit-02 (`.67`), Unit-00 (`.68`), dan Sachiel (`10.90.3.130`).
+
+### Script konfigurasi di Magi-Balthasar
+
+**File:** `/root/magi-balthasar-firewall.sh`.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || exit 1
+
+CHAIN="BALTHASAR_GUARD"
+iptables -N "$CHAIN" 2>/dev/null || true
+iptables -F "$CHAIN"
+
+# Casper boleh masuk ke kedua port.
+iptables -A "$CHAIN" -s 10.90.4.58 -p tcp \
+  -m multiport --dports 5000,5001 -j ACCEPT
+
+# Semua anggota Pilot boleh masuk.
+for IP in 10.90.4.66 10.90.4.67 10.90.4.68 10.90.3.130; do
+  iptables -A "$CHAIN" -s "$IP" -p tcp \
+    -m multiport --dports 5000,5001 -j ACCEPT
+done
+
+# Klien lainnya ditolak seketika pada dua port tersebut.
+iptables -A "$CHAIN" -p tcp \
+  -m multiport --dports 5000,5001 \
+  -j REJECT --reject-with tcp-reset
+iptables -A "$CHAIN" -j RETURN
+
+iptables -C INPUT -j "$CHAIN" 2>/dev/null || \
+  iptables -I INPUT 1 -j "$CHAIN"
+
+echo "[Balthasar] Firewall nomor 13 aktif"
+iptables -S
+```
+
+### Langkah pengujian
+
+1. **Aktifkan dan periksa server Balthasar:**
+
+   ```sh
+   sh /root/magi-balthasar-firewall.sh
+   ```
+
+ ```sh  
+  echo "=== LISTENER ==="
+ss -lntp | grep -E ':(5000|5001)([[:space:]]|$)'
+
+echo "=== FIREWALL CHAIN ==="
+iptables -vnL BALTHASAR_GUARD --line-numbers
+
+echo "=== INPUT CHAIN ==="
+iptables -vnL INPUT --line-numbers
+
+   ```
+
+![alt text](assets/image-3.png)
+![alt text](<assets/Screenshot 2026-11-27 174551.png>)
+
+2. **Dari Lilith (non-Pilot):**
+
+   ```sh
+   nc -z -v -w 3 10.90.4.59 5000
+   echo "EXIT CODE: $?"
+   nc -z -v -w 3 10.90.4.59 5001
+   echo "EXIT CODE: $?"
+   ```
+
+  ![alt text](<assets/Screenshot 2026-11-27 174712.png>)
+
+3. **Dari Magi-Melchior (non-Pilot):** ulangi dua perintah `nc` yang sama.
+   
+  ![alt text](<assets/Screenshot 2026-11-27 174732.png>)
+
+4. **Dari Unit-01 (Pilot):** ulangi dua perintah `nc` yang sama.
+
+![alt text](<assets/Screenshot 2026-11-27 174746.png>)
+
+5. **Dari Magi-Casper (pengecualian khusus):** ulangi dua perintah `nc` yang sama.
+
+![alt text](<assets/Screenshot 2026-11-27 175358.png>)
+
+6. **Dari Balthasar**, periksa internet, lalu tampilkan counter:
+
+   ```sh
+   ping -c 4 8.8.8.8
+   iptables -vnL BALTHASAR_GUARD --line-numbers
+   ```
+![alt text](<assets/Screenshot 2026-11-27 174805.png>)
+![alt text](<assets/Screenshot 2026-11-27 174825.png>)
+
+### Hasil yang diharapkan
+
+| Sumber | TCP 5000 | TCP 5001 |
+| --- | --- | --- |
+| Lilith | `Connection refused`, exit 1 | `Connection refused`, exit 1 |
+| Magi-Melchior | Ditolak cepat, exit 1 | Ditolak cepat, exit 1 |
+| Unit-01 (Pilot) | Berhasil, exit 0 | Berhasil, exit 0 |
+| Magi-Casper | Berhasil, exit 0 | Berhasil, exit 0 |
+
+Kedua port berstatus `LISTEN`. Chain `BALTHASAR_GUARD` dipanggil dari `INPUT` dan mempunyai 5 aturan `ACCEPT` sumber, satu `REJECT --reject-with tcp-reset`, serta `RETURN`. Counter aturan yang sesuai meningkat. Ping Balthasar ke internet tetap berhasil. **Pesan tidak otomatis muncul di sisi klien saat memakai `nc -z`**, karena opsi tersebut hanya memeriksa keberhasilan koneksi.
+
+---
+
+## Soal 14 — Jadwal Akses Pen-Pen Berdasarkan Kelompok
+
+### Maksud soal dan tugas
+
+Pen-Pen (`10.90.3.195`) menerima ping dan koneksi TCP port 80 sesuai identitas dan jadwal kelompok:
+
+| Kelompok | Anggota | Waktu diizinkan (WIB/UTC+7) | Ekuivalen UTC untuk `iptables -m time` |
+| --- | --- | --- | --- |
+| Pilot | Unit-01, Unit-02, Unit-00, Sachiel | Senin–Jumat, 08:00–16:00 | Senin–Jumat, **01:00–09:00 UTC** |
+| Staf Geofront | Lilith, Adam | Setiap hari, 17:00–23:00 | Setiap hari, **10:00–16:00 UTC** |
+| Dummy System | Entry-Plug, Dummy-Plug, Spy | Tidak pernah | Selalu `REJECT` |
+| Node lain | Tidak termasuk kelompok di atas | Bebas menurut kebijakan awal | `RETURN` dari chain khusus |
+
+**Hal penting:** Jadwal di script memakai **UTC**, sedangkan jadwal pada soal memakai **WIB**. Pengujian sementara dapat mengubah jam di script untuk memaksa kondisi “boleh” dan “tidak boleh”, tetapi sesudahnya **wajib mengembalikan jam resmi**.
+
+### Script konfigurasi di Pen-Pen
+
+**File:** `/root/pen-pen-firewall.sh`.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || { echo "Harus root"; exit 1; }
+
+# Jadwal asli dalam UTC (WIB dikurangi 7 jam).
+PILOT_START="01:00"
+PILOT_STOP="09:00"
+PILOT_DAYS="Mon,Tue,Wed,Thu,Fri"
+STAF_START="10:00"
+STAF_STOP="16:00"
+
+CHAIN="PENPEN_SCHEDULE"
+iptables -N "$CHAIN" 2>/dev/null || true
+iptables -F "$CHAIN"
+
+# Dummy System: selalu ditolak.
+for IP in 10.90.4.50 10.90.4.51 10.90.4.102; do
+  iptables -A "$CHAIN" -s "$IP" -p icmp \
+    --icmp-type echo-request -j REJECT
+  iptables -A "$CHAIN" -s "$IP" -p tcp --dport 80 \
+    -j REJECT --reject-with tcp-reset
+done
+
+# Pilot: izin hanya saat jadwal hari kerja.
+for IP in 10.90.4.66 10.90.4.67 10.90.4.68 10.90.3.130; do
+  iptables -A "$CHAIN" -s "$IP" -p icmp --icmp-type echo-request \
+    -m time --timestart "$PILOT_START" --timestop "$PILOT_STOP" \
+    --weekdays "$PILOT_DAYS" -j ACCEPT
+  iptables -A "$CHAIN" -s "$IP" -p icmp --icmp-type echo-request -j REJECT
+
+  iptables -A "$CHAIN" -s "$IP" -p tcp --dport 80 \
+    -m time --timestart "$PILOT_START" --timestop "$PILOT_STOP" \
+    --weekdays "$PILOT_DAYS" -j ACCEPT
+  iptables -A "$CHAIN" -s "$IP" -p tcp --dport 80 \
+    -j REJECT --reject-with tcp-reset
+done
+
+# Staf: setiap hari, hanya saat jam staf.
+for IP in 10.90.4.74 10.90.4.75; do
+  iptables -A "$CHAIN" -s "$IP" -p icmp --icmp-type echo-request \
+    -m time --timestart "$STAF_START" --timestop "$STAF_STOP" -j ACCEPT
+  iptables -A "$CHAIN" -s "$IP" -p icmp --icmp-type echo-request -j REJECT
+
+  iptables -A "$CHAIN" -s "$IP" -p tcp --dport 80 \
+    -m time --timestart "$STAF_START" --timestop "$STAF_STOP" -j ACCEPT
+  iptables -A "$CHAIN" -s "$IP" -p tcp --dport 80 \
+    -j REJECT --reject-with tcp-reset
+done
+
+# Tidak menambah pembatasan untuk node lainnya.
+iptables -A "$CHAIN" -j RETURN
+iptables -C INPUT -j "$CHAIN" 2>/dev/null || \
+  iptables -I INPUT 1 -j "$CHAIN"
+
+echo "[Pen-Pen] Firewall nomor 14 aktif"
+iptables -S "$CHAIN"
+```
+
+### Langkah pengujian: tiga kondisi
+
+**Persiapan — console Pen-Pen:**
+
+```sh
+date -u
+grep -nE 'PILOT_START|PILOT_STOP|PILOT_DAYS|STAF_START|STAF_STOP|CHAIN=' /root/pen-pen-firewall.sh
+ss -lntp | grep ':80'
+sh /root/pen-pen-firewall.sh
+iptables -C INPUT -j PENPEN_SCHEDULE && echo 'CHAIN TERPASANG'
+```
+![alt text](<assets/Screenshot 2026-11-27 180019.png>)
+
+**Perintah uji yang sama untuk setiap kondisi:** jalankan masing-masing dari **Unit-01**, **Lilith**, dan **Spy** (tiap node memakai console sendiri):
+
+```sh
+ping -c 4 10.90.3.195
+nc -w 3 10.90.3.195 80 </dev/null
+echo "TCP EXIT CODE: $?"
+```
+
+1. **Kondisi A — jadwal resmi.** Periksa `date -u`, lalu jalankan uji pada tiga node. Hasil Unit-01/Lilith mengikuti jam dan hari nyata: di luar jendela masing-masing akan ditolak. Spy **selalu** ditolak. (jam sesuai soal dan pengujian dilakukan jam 17.00 WIB)
+
+![alt text](<assets/Screenshot 2026-11-27 181340.png>)
+![alt text](<assets/Screenshot 2026-11-27 181409.png>)
+![alt text](<assets/Screenshot 2026-11-27 181356.png>)
+
+2. **Kondisi B — simulasi jam diizinkan.** Dalam uji coba, interval sementara diatur ke **10:00–12:00 UTC** untuk Pilot dan Staf. Interval itu hanya sah dipakai **jika waktu UTC uji memang berada dalam jendela tersebut dan harinya sesuai**. Jika tidak, sesuaikan angka jam sementara agar mencakup waktu UTC saat pengujian. Contoh persis dari catatan (ini dilakukan jam 17.00 WIB):
+
+   ```sh
+   sed -i \
+     -e 's/^PILOT_START=.*/PILOT_START="010:00"/' \
+     -e 's/^PILOT_STOP=.*/PILOT_STOP="12:00"/' \
+     -e 's/^PILOT_DAYS=.*/PILOT_DAYS="Mon,Tue,Wed,Thu,Fri"/' \
+     -e 's/^STAF_START=.*/STAF_START="10:00"/' \
+     -e 's/^STAF_STOP=.*/STAF_STOP="12:00"/' \
+     /root/pen-pen-firewall.sh
+   sh /root/pen-pen-firewall.sh
+   ```
+![alt text](<assets/Screenshot 2026-11-27 180419.png>)
+
+   Ulangi uji dari Unit-01/Lilith/Spy. **Target:** Unit-01 dan Lilith berhasil ping dan membaca banner `Welcome to Pen-Pen`, Spy tetap ditolak.
+   ![alt text](<assets/Screenshot 2026-11-27 180541.png>)
+   ![alt text](<assets/Screenshot 2026-11-27 180603.png>)
+   ![alt text](<assets/Screenshot 2026-11-27 180626.png>)
+
+1. **Kondisi C — simulasi di luar jam.** Ubah ke jendela waktu yang **tidak mencakup** jam UTC aktual. Contoh 00:00–00:01 UTC:
+
+   ```sh
+   sed -i \
+     -e 's/^PILOT_START=.*/PILOT_START="00:00"/' \
+     -e 's/^PILOT_STOP=.*/PILOT_STOP="00:01"/' \
+     -e 's/^PILOT_DAYS=.*/PILOT_DAYS="Mon,Tue,Wed,Thu,Fri"/' \
+     -e 's/^STAF_START=.*/STAF_START="00:00"/' \
+     -e 's/^STAF_STOP=.*/STAF_STOP="00:01"/' \
+     /root/pen-pen-firewall.sh
+   sh /root/pen-pen-firewall.sh
+   ```
+![alt text](<assets/Screenshot 2026-11-27 180908.png>)
+
+   Ulangi tes. **Target:** Unit-01, Lilith, dan Spy semuanya ditolak (ping gagal, TCP `Connection refused`/exit bukan 0).
+![alt text](<assets/Screenshot 2026-11-27 181021.png>)
+![alt text](<assets/Screenshot 2026-11-27 181037.png>)
+![alt text](<assets/Screenshot 2026-11-27 181055.png>)
+
+**Wajib: kembalikan jadwal resmi:**
+
+```sh
+# Console Pen-Pen
+sed -i \
+  -e 's/^PILOT_START=.*/PILOT_START="01:00"/' \
+  -e 's/^PILOT_STOP=.*/PILOT_STOP="09:00"/' \
+  -e 's/^PILOT_DAYS=.*/PILOT_DAYS="Mon,Tue,Wed,Thu,Fri"/' \
+  -e 's/^STAF_START=.*/STAF_START="10:00"/' \
+  -e 's/^STAF_STOP=.*/STAF_STOP="16:00"/' \
+  /root/pen-pen-firewall.sh
+sh /root/pen-pen-firewall.sh
+iptables -vnL PENPEN_SCHEDULE --line-numbers
+```
+![alt text](<assets/Screenshot 2026-11-27 181311.png>)
+![alt text](<assets/Screenshot 2026-11-27 181325.png>)
+
+### Hasil yang diharapkan
+
+| Sumber | Dalam jadwal yang diizinkan | Di luar jadwal | Alasan |
+| --- | --- | --- | --- |
+| Unit-01 | Ping dan TCP80 berhasil | Keduanya ditolak | Anggota Pilot |
+| Lilith | Ping dan TCP80 berhasil | Keduanya ditolak | Staf Geofront |
+| Spy | Keduanya ditolak | Keduanya ditolak | Dummy System, larangan permanen |
+
+`REJECT` terhadap ICMP dapat terlihat sebagai `Destination Port Unreachable`, dan TCP ditolak dengan `Connection refused`. Pastikan waktu diinterpretasikan dalam **UTC** oleh `iptables -m time` dan tanggal/hari sistem benar. Aturan jadwal **tidak perlu mengubah jam mesin**.
+
+---
+
+## Soal 15 — Membatasi Ping Masuk Tokyo3-Core
+
+### Maksud soal dan tugas
+
+Tokyo3-Core perlu menghadapi banjir ping. Maksimal rata-rata **lima ICMP echo-request per detik** diperbolehkan masuk. Ping yang melebihi kapasitas dibuang, tetapi ping normal yang tidak berlebihan tetap bisa dijawab. Ping **yang dikirim keluar dari Tokyo3-Core** tidak terpengaruh. Implementasi menggunakan modul `limit` pada chain khusus yang dipanggil dari `INPUT`.
+
+### Script konfigurasi di Tokyo3-Core
+
+**File:** `/root/tokyo3-core.sh`. Server banner TCP 80 dan 8080 berasal dari konfigurasi layanan yang sudah disiapkan sebelumnya, pastikan kedua listener tetap berjalan saat menguji soal 16.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || exit 1
+
+CHAIN="TOKYO_PING_LIMIT"
+iptables -N "$CHAIN" 2>/dev/null || true
+iptables -F "$CHAIN"
+
+# Token bucket: 5 paket per detik, burst awal 5.
+iptables -A "$CHAIN" -m limit \
+  --limit 5/second --limit-burst 5 -j ACCEPT
+
+# Ping masuk yang melebihi batas dibuang.
+iptables -A "$CHAIN" -j DROP
+
+# Hanya mengatur echo-request yang masuk, bukan OUTPUT.
+iptables -C INPUT -p icmp --icmp-type echo-request \
+  -j "$CHAIN" 2>/dev/null || \
+iptables -I INPUT 1 -p icmp --icmp-type echo-request \
+  -j "$CHAIN"
+
+echo "[Tokyo3-Core] Pembatasan ping aktif"
+iptables -S
+```
+
+### Langkah pengujian 
+
+1. **Aktifkan di Tokyo3-Core** dan cek aturan:
+
+   ```sh
+   sh /root/tokyo3-core.sh
+   iptables -S INPUT
+   iptables -vnL TOKYO_PING_LIMIT --line-numbers
+   ```
+![alt text](<assets/Screenshot 2026-11-27 182004.png>)
+
+2. **Uji banjir ping.** Atur ulang penghitung di Tokyo3-Core, lalu dari Lilith kirim 50 ping rapat:
+
+   ```sh
+   # Tokyo3-Core
+   iptables -Z TOKYO_PING_LIMIT
+
+   # Lilith
+   ping -i 0.1 -c 50 10.90.4.106
+
+   # Tokyo3-Core setelah flood
+   iptables -vnL TOKYO_PING_LIMIT --line-numbers
+   ```
+![alt text](assets/image-4.png)
+![alt text](<assets/Screenshot 2026-11-27 182219.png>)
+![alt text](assets/image-5.png)
+
+3. **Uji ping normal** setelah mereset counter:
+
+   ```sh
+   # Tokyo3-Core
+   iptables -Z TOKYO_PING_LIMIT
+
+   # Lilith: jeda 3 detik per ping
+   ping -i 3 -c 4 10.90.4.106
+
+   # Tokyo3-Core
+   iptables -vnL TOKYO_PING_LIMIT --line-numbers
+   ```
+![alt text](assets/image-6.png)
+![alt text](<assets/Screenshot 2026-11-27 182342.png>)
+![alt text](assets/image-7.png)
+
+
+4. **Uji arah keluar:**
+
+   ```sh
+   # Tokyo3-Core
+   iptables -Z TOKYO_PING_LIMIT
+   ping -c 4 10.90.4.74
+   iptables -vnL TOKYO_PING_LIMIT --line-numbers
+   ```
+![alt text](<assets/Screenshot 2026-11-27 182608.png>)
+
+### Hasil yang diharapkan
+
+| Pengujian | Hasil benar |
+| --- | --- |
+| Lilith, `ping -i 0.1 -c 50` | Sebagian ping tidak mendapat balasan, **tidak harus tepat 5 balasan** karena limit adalah token bucket (ada burst dan pengisian ulang) |
+| Counter setelah flood | Rule `ACCEPT` **dan** `DROP` sama-sama bertambah |
+| Lilith, `ping -i 3 -c 4` | Empat balasan, `0% packet loss`, setelah reset, counter `ACCEPT≈4`, `DROP=0` |
+| Tokyo3-Core → Lilith | Ping keluar tetap berhasil, biasanya `0% packet loss` |
+| Counter setelah hanya ping keluar | Tetap `0` pada kedua rule karena `INPUT` hanya memeriksa **echo-request masuk** |
+
+
+---
+
+## Soal 16 — Mencatat dan Menolak Scan Dummy-Plug
+
+### Maksud soal dan tugas
+
+Dummy-Plug (`10.90.4.51`) mencoba menghubungi port sensitif TCP **22, 23, dan 3306** di Tokyo3-Core (`10.90.4.106`). Setiap upaya harus:
+
+1. Tercatat melalui target `LOG` dengan prefix kapital **`SCAN-NERV:`**.
+2. Langsung ditolak dengan **TCP reset**, bukan dibiarkan timeout.
+3. Tidak mengganggu akses Dummy-Plug ke port **80** dan **8080**, maupun klien lain yang tidak termasuk sumber terlarang.
+
+Dalam container, isi log kernel sering tidak terbaca, sehingga **counter rule LOG** menjadi bukti utama pencatatan.
+
+### Script konfigurasi di Tokyo3-Core
+
+**File:** `/root/tokyo3-scan.sh`.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || exit 1
+
+CHAIN="TOKYO_SCAN_GUARD"
+DUMMY_IP="10.90.4.51"
+
+iptables -N "$CHAIN" 2>/dev/null || true
+iptables -F "$CHAIN"
+
+# Catat setiap upaya koneksi BARU yang cocok dengan chain.
+iptables -A "$CHAIN" -m conntrack --ctstate NEW \
+  -p tcp -j LOG --log-prefix "SCAN-NERV: " --log-level 4
+
+# Tolak langsung dengan TCP RST.
+iptables -A "$CHAIN" -m conntrack --ctstate NEW \
+  -p tcp -j REJECT --reject-with tcp-reset
+
+# Chain dipasang hanya untuk Dummy-Plug ke tiga port sensitif.
+iptables -C INPUT -p tcp -s "$DUMMY_IP" \
+  -m multiport --dports 22,23,3306 -j "$CHAIN" 2>/dev/null || \
+iptables -I INPUT 1 -p tcp -s "$DUMMY_IP" \
+  -m multiport --dports 22,23,3306 -j "$CHAIN"
+
+echo "[Tokyo3-Core] Firewall nomor 16 aktif"
+iptables -S
+```
+
+### Langkah pengujian
+
+1. **Tokyo3-Core:**
+
+   ```sh
+   sh /root/tokyo3-scan.sh
+   iptables -vnL TOKYO_SCAN_GUARD --line-numbers
+   iptables -S INPUT
+   ```
+![alt text](<assets/Screenshot 2026-11-27 183411.png>)
+
+2. **Dummy-Plug — scan tiga port sensitif:**
+
+   ```sh
+   nc -w 2 10.90.4.106 22 </dev/null
+   echo "EXIT CODE: $?"
+   nc -w 2 10.90.4.106 23 </dev/null
+   echo "EXIT CODE: $?"
+   nc -w 2 10.90.4.106 3306 </dev/null
+   echo "EXIT CODE: $?"
+   ```
+![alt text](assets/image-8.png)
+
+3. **Dummy-Plug — pastikan layanan biasa tidak terblokir:**
+
+   ```sh
+   nc -w 3 10.90.4.106 80
+   nc -w 3 10.90.4.106 8080
+   ```
+   ![alt text](assets/image-9.png)
+
+4. **Tokyo3-Core — lihat counter setelah scan:**
+
+   ```sh
+   iptables -vnL TOKYO_SCAN_GUARD --line-numbers
+   ```
+
+   ![alt text](<assets/Screenshot 2026-11-27 183630.png>)
+
+### Hasil yang diharapkan
+
+- Ketiga koneksi ke port 22, 23, 3306 **gagal cepat** dengan exit code bukan nol, lazimnya `1`, bila memakai `nc -v` dapat terlihat `Connection refused`.
+- Akses ke port 80 menampilkan **`Welcome to Tokyo3-Core`** dan port 8080 menampilkan **`Tokyo3-Core Service 8080`** (sesuai banner yang sebelumnya dikonfigurasi di topologi ini).
+- Counter `LOG` dan `REJECT` bertambah setelah tiga percobaan koneksi baru. Keduanya semestinya menghitung upaya yang sama, meskipun angka total dapat berubah karena retransmisi atau lalu lintas tambahan.
+- Prefiks tertulis `SCAN-NERV: ` di rule (`iptables -S TOKYO_SCAN_GUARD`). Tidak munculnya keluaran `dmesg`/log kernel **tidak berarti logging gagal** jika rule `LOG` ada dan counternya meningkat.
+
+---
+
+## Soal 17 — Pengalihan TCP Casper–Zeruel ke Pen-Pen (DNAT + SNAT)
+
+### Maksud soal dan tugas
+
+Fuyutsuki harus “mencegat” **semua koneksi TCP** dari Magi-Casper (`10.90.4.58`) yang ditujukan ke Zeruel (`10.90.4.82`), lalu mengarahkannya ke Pen-Pen (`10.90.3.195`). Dari sudut pandang Casper, ia tetap menghubungi alamat Zeruel. Di belakang layar, router Fuyutsuki:
+
+- Melakukan **DNAT** pada `PREROUTING`: mengubah IP tujuan Zeruel menjadi IP Pen-Pen.
+- Melakukan **SNAT** pada `POSTROUTING`: mengubah sumber menjadi alamat Fuyutsuki `10.90.4.125`, sehingga balasan dapat kembali dan dipetakan balik oleh connection tracking.
+- Mengizinkan paket maju dan paket balasannya lewat `FORWARD`.
+
+Pengecualian penting: **ICMP/ping ke Zeruel tidak dialihkan**, karena rule hanya cocok pada protokol TCP. Aturannya tidak dibatasi port 9000, port 9001 juga harus ikut dialihkan.
+
+### Script konfigurasi di Fuyutsuki
+
+**File:** `/root/fuyutsuki-17.sh`. Berikut logika script sesuai screenshot konfigurasi yang dipakai. Blok `while` menghapus rule lama yang terbatas khusus port 9000, agar tidak bertabrakan dengan aturan baru yang mencakup **semua port TCP**.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || exit 1
+
+CASPER="10.90.4.58"
+ZERUEL="10.90.4.82"
+PENPEN="10.90.3.195"
+FUYUTSUKI="10.90.4.125"
+
+# Bersihkan versi lama yang hanya membelokkan port 9000.
+while iptables -t nat -D PREROUTING -i eth1 \
+  -s "$CASPER" -d "$ZERUEL" -p tcp --dport 9000 \
+  -j DNAT --to-destination "$PENPEN":9000 2>/dev/null; do :; done
+
+while iptables -t nat -D POSTROUTING -o eth2 \
+  -s "$CASPER" -d "$PENPEN" -p tcp --dport 9000 \
+  -j SNAT --to-source "$FUYUTSUKI" 2>/dev/null; do :; done
+
+while iptables -D FORWARD -i eth1 -o eth2 \
+  -s "$CASPER" -d "$PENPEN" -p tcp --dport 9000 \
+  -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+
+# Seluruh TCP dari Casper ke Zeruel dialihkan ke Pen-Pen.
+iptables -t nat -C PREROUTING -i eth1 \
+  -s "$CASPER" -d "$ZERUEL" -p tcp \
+  -j DNAT --to-destination "$PENPEN" 2>/dev/null || \
+iptables -t nat -A PREROUTING -i eth1 \
+  -s "$CASPER" -d "$ZERUEL" -p tcp \
+  -j DNAT --to-destination "$PENPEN"
+
+# SNAT memastikan jalur balasan kembali melalui Fuyutsuki.
+iptables -t nat -C POSTROUTING -o eth2 \
+  -s "$CASPER" -d "$PENPEN" -p tcp \
+  -j SNAT --to-source "$FUYUTSUKI" 2>/dev/null || \
+iptables -t nat -A POSTROUTING -o eth2 \
+  -s "$CASPER" -d "$PENPEN" -p tcp \
+  -j SNAT --to-source "$FUYUTSUKI"
+
+# Teruskan koneksi baru/aktif ke arah Pen-Pen.
+iptables -C FORWARD -i eth1 -o eth2 \
+  -s "$CASPER" -d "$PENPEN" -p tcp \
+  -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT 2>/dev/null || \
+iptables -I FORWARD 1 -i eth1 -o eth2 \
+  -s "$CASPER" -d "$PENPEN" -p tcp \
+  -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+
+# Izinkan balasan koneksi dari Pen-Pen ke Terminal.
+iptables -C FORWARD -i eth2 -o eth1 \
+  -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+iptables -I FORWARD 1 -i eth2 -o eth1 \
+  -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+echo "[Fuyutsuki] Pengalihan seluruh TCP Casper ke Pen-Pen aktif"
+iptables -t nat -L PREROUTING -n -v --line-numbers
+iptables -t nat -L POSTROUTING -n -v --line-numbers
+iptables -L FORWARD -n -v --line-numbers
+```
+
+### Langkah pengujian
+
+1. **Di Fuyutsuki:**
+
+   ```sh
+   sh /root/fuyutsuki-17.sh
+   iptables -t nat -vnL PREROUTING --line-numbers
+   iptables -t nat -vnL POSTROUTING --line-numbers
+   iptables -vnL FORWARD --line-numbers
+   ```
+
+   ![alt text](<assets/Screenshot 2026-11-27 185718.png>)
+
+2. **Buat penerima port 9000 di Pen-Pen dan Zeruel.** Buka dua console terpisah. `nc -l` menangani satu koneksi, jalankan ulang jika listener sudah selesai.
+
+   ```sh
+   # Console Pen-Pen
+   nc -l -p 9000 | tee /tmp/no17-penpen-9000.log
+
+   # Console Zeruel
+   nc -l -p 9000 | tee /tmp/no17-zeruel-9000.log
+   ```
+
+3. **Dari Magi-Casper**, hubungi **Zeruel** padahal pesan semestinya masuk ke **Pen-Pen**:
+
+   ```sh
+   printf 'NERV-NO17-TEST\n' | nc -v -w 3 10.90.4.82 9000
+   echo "EXIT CODE: $?"
+   ```
+![alt text](<assets/Screenshot 2026-11-27 185936.png>)
+![alt text](<assets/Screenshot 2026-11-27 185906.png>)
+![alt text](<assets/Screenshot 2026-11-27 185921.png>)
+4. **Ulangi dengan port 9001** untuk membuktikan aturan memang mencakup semua port TCP. Buka listener baru di Pen-Pen dan Zeruel pada port 9001, kemudian dari Casper:
+
+   ```sh
+   printf 'NERV-NO17-PORT9001\n' | nc -v -w 3 10.90.4.82 9001
+   echo "EXIT CODE: $?"
+   ```
+![alt text](<assets/Screenshot 2026-11-27 190141.png>)
+
+5. **Periksa isi penerima** (setelah listener selesai):
+
+   ```sh
+   # Pen-Pen
+   cat /tmp/no17-penpen-9000.log
+   cat /tmp/no17-penpen-9001.log
+
+   # Zeruel
+   cat /tmp/no17-zeruel-9000.log
+   cat /tmp/no17-zeruel-9001.log
+   ```
+![alt text](<assets/Screenshot 2026-11-27 190154.png>)
+![alt text](<assets/Screenshot 2026-11-27 190201.png>)
+
+6. **Periksa conntrack/counter** saat koneksi aktif dan sesudah mengirim pesan:
+
+   ```sh
+   # Fuyutsuki
+   conntrack -L -p tcp 2>/dev/null | grep 9000
+   iptables -t nat -vnL PREROUTING --line-numbers
+   iptables -t nat -vnL POSTROUTING --line-numbers
+   iptables -vnL FORWARD --line-numbers
+
+   # Magi-Casper
+   ping -c 4 10.90.4.82
+   ```
+![alt text](<assets/Screenshot 2026-11-27 192058.png>)
+![alt text](<assets/Screenshot 2026-11-27 192121.png>)
+
+### Hasil yang diharapkan
+
+| Pengujian | Hasil benar |
+| --- | --- |
+| Casper TCP ke `10.90.4.82:9000` | Koneksi sukses (`EXIT CODE: 0`), teks `NERV-NO17-TEST` tiba di Pen-Pen |
+| Casper TCP ke `10.90.4.82:9001` | Koneksi sukses, teks `NERV-NO17-PORT9001` tiba di Pen-Pen |
+| Log listener Zeruel | Tidak berisi kedua pesan TCP Casper (listener Zeruel tidak menerima koneksi yang dialihkan) |
+| Rule NAT di Fuyutsuki | DNAT `10.90.4.82 → 10.90.3.195`, SNAT sumber ke `10.90.4.125`, counter bertambah |
+| Rule `FORWARD` | Ada aturan untuk arah baru dan balasan, counter dapat bertambah |
+| Casper `ping 10.90.4.82` | Berhasil, tidak dibelokkan karena ICMP bukan TCP |
+
+
+---
+
+## Soal 18 — Pengamanan Zona Monolith dan Radar di Shigeru
+
+### Maksud soal dan tugas
+
+Shigeru adalah router menuju dua zona terlindungi: **Monolith `10.90.4.80/29`** (Zeruel dan Armisael) dan **Radar `10.90.4.88/29`**. Lalu lintas dari luar yang melewati interface hulu `eth0` menuju zona tersebut harus diblokir, **kecuali** ping dari subnet Terminal `10.90.4.56/29`. Balasan koneksi yang sudah terbentuk tetap boleh lewat, dan lalu lintas zona ke luar tidak ikut dibatasi oleh rule ini.
+
+### Script konfigurasi di Shigeru
+
+**File:** `/root/shigeru-18.sh`.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || exit 1
+
+CHAIN="SHIGERU_ZONE_GUARD"
+MONOLITH="10.90.4.80/29"
+RADAR="10.90.4.88/29"
+TERMINAL="10.90.4.56/29"
+
+sysctl -w net.ipv4.ip_forward=1
+
+iptables -N "$CHAIN" 2>/dev/null || true
+iptables -F "$CHAIN"
+
+# Balasan koneksi yang sudah berjalan tidak diganggu.
+iptables -A "$CHAIN" -m conntrack \
+  --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# Terminal boleh ping dua zona sensitif.
+iptables -A "$CHAIN" -i eth0 -s "$TERMINAL" \
+  -d "$MONOLITH" -p icmp --icmp-type echo-request -j ACCEPT
+iptables -A "$CHAIN" -i eth0 -s "$TERMINAL" \
+  -d "$RADAR" -p icmp --icmp-type echo-request -j ACCEPT
+
+# Akses dari jalur hulu ke zona sensitif lainnya dibuang.
+iptables -A "$CHAIN" -i eth0 -d "$MONOLITH" -j DROP
+iptables -A "$CHAIN" -i eth0 -d "$RADAR" -j DROP
+
+# Trafik lainnya mengikuti kebijakan dasar router.
+iptables -A "$CHAIN" -j RETURN
+iptables -C FORWARD -j "$CHAIN" 2>/dev/null || \
+  iptables -I FORWARD 1 -j "$CHAIN"
+
+echo "[Shigeru] Firewall nomor 18 aktif"
+iptables -L FORWARD -n -v --line-numbers
+iptables -L "$CHAIN" -n -v --line-numbers
+```
+
+### Langkah pengujian
+
+1. **Di Shigeru**, aktifkan dan cek chain:
+
+   ```sh
+   sh /root/shigeru-18.sh
+   iptables -C FORWARD -j SHIGERU_ZONE_GUARD && echo 'CHAIN TERPASANG'
+   iptables -vnL SHIGERU_ZONE_GUARD --line-numbers
+   ```
+![alt text](<assets/Screenshot 2026-11-27 193203.png>)
+
+2. **Di Magi-Casper** (termasuk subnet Terminal), ping Zeruel:
+
+   ```sh
+   ping -c 4 10.90.4.82
+   ```
+![alt text](<assets/Screenshot 2026-11-27 193224.png>)
+
+3. **Di Lilith** (bukan subnet Terminal), ping Zeruel:
+
+   ```sh
+   ping -c 4 10.90.4.82
+   ```
+![alt text](<assets/Screenshot 2026-11-27 193257.png>)
+
+4. **Di Zeruel**, ping Lilith (arah keluar dari zona):
+
+   ```sh
+   ping -c 4 10.90.4.74
+   ```
+![alt text](<assets/Screenshot 2026-11-27 193312.png>)
+
+5. **Kembali ke Shigeru**, tunjukkan counter rule:
+
+   ```sh
+   iptables -vnL SHIGERU_ZONE_GUARD --line-numbers
+   ```
+![alt text](<assets/Screenshot 2026-11-27 193338.png>)
+
+### Hasil yang diharapkan
+
+| Arah | Hasil benar | Rule utama |
+| --- | --- | --- |
+| Casper → Zeruel (ICMP) | Berhasil, `0% packet loss` | `ACCEPT` Terminal → Monolith |
+| Lilith → Zeruel (ICMP) | Gagal, `100% packet loss` | `DROP` menuju Monolith dari `eth0` |
+| Zeruel → Lilith (ICMP) | Berhasil, `0% packet loss` | `RETURN` untuk permintaan keluar, `ESTABLISHED,RELATED` untuk balasan |
+
+Counter rule `ACCEPT Terminal→Monolith` dan `DROP eth0→Monolith` bertambah. Counter Radar boleh tetap nol jika tidak ada paket uji ke subnet Radar. 
+
+---
+
+## Soal 19 — Mengisolasi Armisael Secara Dua Arah
+
+### Maksud soal dan tugas
+
+Armisael (`10.90.4.83`) harus sepenuhnya terisolasi, **tanpa mengubah konfigurasi firewall di Armisael**. Pemblokiran harus meliputi:
+
+- Armisael → internet/Seele `8.8.8.8`.
+- Armisael ↔ jaringan lain melalui router Shigeru.
+- Armisael ↔ gateway Shigeru `10.90.4.81`.
+- Armisael ↔ Zeruel `10.90.4.82` yang **satu subnet/segmen** sehingga paketnya tidak selalu melewati router Shigeru.
+
+Itulah sebabnya aturan harus dipasang pada **dua node**: Shigeru untuk trafik terarah/routing dan Zeruel untuk komunikasi satu segmen. Node yang lain seperti Zeruel tidak boleh ikut terputus dari internet atau Lilith.
+
+### Script A — Shigeru
+
+**File:** `/root/shigeru-19.sh`.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || exit 1
+
+ARMISAEL="10.90.4.83"
+MONOLITH_IF="eth1"
+
+# Armisael -> gateway Shigeru.
+iptables -C INPUT -i "$MONOLITH_IF" -s "$ARMISAEL" -j DROP 2>/dev/null || \
+  iptables -I INPUT 1 -i "$MONOLITH_IF" -s "$ARMISAEL" -j DROP
+
+# Shigeru -> Armisael.
+iptables -C OUTPUT -o "$MONOLITH_IF" -d "$ARMISAEL" -j DROP 2>/dev/null || \
+  iptables -I OUTPUT 1 -o "$MONOLITH_IF" -d "$ARMISAEL" -j DROP
+
+# Armisael -> jaringan lain.
+iptables -C FORWARD -i "$MONOLITH_IF" -s "$ARMISAEL" -j DROP 2>/dev/null || \
+  iptables -I FORWARD 1 -i "$MONOLITH_IF" -s "$ARMISAEL" -j DROP
+
+# Jaringan lain -> Armisael.
+iptables -C FORWARD -o "$MONOLITH_IF" -d "$ARMISAEL" -j DROP 2>/dev/null || \
+  iptables -I FORWARD 1 -o "$MONOLITH_IF" -d "$ARMISAEL" -j DROP
+
+echo "[Shigeru] Isolasi Armisael aktif"
+iptables -L INPUT -n -v --line-numbers
+iptables -L OUTPUT -n -v --line-numbers
+iptables -L FORWARD -n -v --line-numbers
+```
+
+### Script B — Zeruel
+
+**File:** `/root/zeruel-19.sh`.
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || exit 1
+
+ARMISAEL="10.90.4.83"
+MONOLITH_IF="eth0"
+
+# Paket Armisael -> Zeruel di segmen lokal.
+iptables -C INPUT -i "$MONOLITH_IF" -s "$ARMISAEL" -j DROP 2>/dev/null || \
+  iptables -I INPUT 1 -i "$MONOLITH_IF" -s "$ARMISAEL" -j DROP
+
+# Paket Zeruel -> Armisael di segmen lokal.
+iptables -C OUTPUT -o "$MONOLITH_IF" -d "$ARMISAEL" -j DROP 2>/dev/null || \
+  iptables -I OUTPUT 1 -o "$MONOLITH_IF" -d "$ARMISAEL" -j DROP
+
+echo "[Zeruel] Komunikasi dengan Armisael diblokir"
+iptables -L INPUT -n -v --line-numbers
+iptables -L OUTPUT -n -v --line-numbers
+```
+
+### Langkah pengujian 
+
+**A. Pasang aturan dan periksa counter awal.**
+
+```sh
+# Shigeru
+sh /root/shigeru-19.sh
+iptables -vnL INPUT --line-numbers
+iptables -vnL OUTPUT --line-numbers
+iptables -vnL FORWARD --line-numbers
+
+# Zeruel
+sh /root/zeruel-19.sh
+iptables -vnL INPUT --line-numbers
+iptables -vnL OUTPUT --line-numbers
+```
+![alt text](<assets/Screenshot 2026-11-27 194337.png>)
+![alt text](<assets/Screenshot 2026-11-27 194321.png>)
+
+
+**B. Dari Armisael — semua harus gagal.**
+
+```sh
+ping -c 4 8.8.8.8
+nc -v -w 3 8.8.8.8 53 </dev/null
+echo "EXIT CODE: $?"
+
+ping -c 4 10.90.4.82
+printf 'ARMISAEL-TO-ZERUEL-NO19\n' | nc -v -w 3 10.90.4.82 9000
+echo "EXIT CODE: $?"
+
+ping -c 4 10.90.4.74
+printf 'ARMISAEL-TO-LILITH-NO19\n' | nc -v -w 3 10.90.4.74 9000
+echo "EXIT CODE: $?"
+
+ping -c 4 10.90.4.81
+```
+![alt text](<assets/Screenshot 2026-11-27 194918.png>)
+
+**C. Dari Zeruel — uji bahwa klien sehat tidak ikut terisolasi.**
+
+```sh
+ping -c 4 8.8.8.8
+nc -v -w 3 8.8.8.8 53 </dev/null
+echo "EXIT CODE: $?"
+
+ping -c 4 10.90.4.74
+```
+![alt text](assets/image-10.png)
+
+**D. Uji pesan TCP Zeruel ke Lilith.** **Pastikan listener Lilith aktif** sebelum perintah kirim. Jika `Connection refused` tetapi ping berhasil, penyebabnya sering **belum ada proses `nc -l`** di Lilith atau listener satu-shot sudah berakhir, bukan isolasi nomor 19.
+
+![alt text](assets/image-11.png)
+
+```sh
+# Lilith (jalankan/ulang jika listener sebelumnya selesai)
+nc -l -p 9000 >> /tmp/no19-lilith.log
+
+# Zeruel (di console terpisah)
+printf 'ZERUEL-TO-LILITH-NO19\n' | nc -v -w 3 10.90.4.74 9000
+echo "EXIT CODE: $?"
+
+# Lilith setelah koneksi selesai
+cat /tmp/no19-lilith.log
+```
+
+**PAS DEMO  GAGAL, UJI COBA ULANG ADA DIBAWAH BAGIAN REVISI**
+
+E. Arah menuju Armisael — harus gagal.**
+
+```sh
+# Zeruel
+ping -c 4 10.90.4.83
+printf 'ZERUEL-TO-ARMISAEL-NO19\n' | nc -v -w 3 10.90.4.83 9000
+echo "EXIT CODE: $?"
+
+# Lilith
+ping -c 4 10.90.4.83
+printf 'LILITH-TO-ARMISAEL-NO19\n' | nc -v -w 3 10.90.4.83 9000
+echo "EXIT CODE: $?"
+```
+![alt text](<assets/Screenshot 2026-11-27 195320.png>)
+![alt text](<assets/Screenshot 2026-11-27 195401.png>)
+
+**F. Buktikan counter dan isi log.**
+
+```sh
+# Shigeru
+iptables -vnL INPUT --line-numbers
+iptables -vnL OUTPUT --line-numbers
+iptables -vnL FORWARD --line-numbers
+
+# Zeruel
+iptables -vnL INPUT --line-numbers
+iptables -vnL OUTPUT --line-numbers
+```
+![alt text](<assets/Screenshot 2026-11-27 195556.png>)
+![alt text](<assets/Screenshot 2026-11-27 195623.png>)
+
+### Hasil yang diharapkan
+
+| Pengujian | Hasil benar |
+| --- | --- |
+| Armisael → `8.8.8.8` ICMP/TCP53 | Gagal, ping `100% packet loss`, TCP timeout/nonzero |
+| Armisael → Zeruel ICMP/TCP9000 | Gagal, log Zeruel tidak mendapat pesan Armisael |
+| Armisael → Lilith ICMP/TCP9000 | Gagal, log Lilith tidak mendapat pesan Armisael |
+| Armisael → gateway `10.90.4.81` | Gagal (`100% packet loss`) |
+| Zeruel → internet ICMP/TCP53 | Berhasil, TCP53 bergantung layanan internet saat pengujian |
+| Zeruel → Lilith ICMP | Berhasil, `0% packet loss` |
+| Zeruel → Lilith TCP9000 | Berhasil (`EXIT CODE: 0`) ketika listener Lilith aktif, pesan muncul di Lilith |
+| Zeruel → Armisael ICMP/TCP | Gagal |
+| Lilith → Armisael ICMP/TCP | Gagal |
+| Counter `DROP` Shigeru dan Zeruel | Bertambah pada rule yang dilewati paket uji |
+
+**Analisis:** Dua rule di Zeruel menutup celah komunikasi lokal yang tidak melalui router. Empat rule di Shigeru menutup trafik menuju/keluar jaringan lain serta gateway. Aturan memakai `-C` sebelum `-I` sehingga **tidak dobel** saat script diulang.
+
+---
+
+## Soal 20 — Uji Kebakaran Geofront: Hapus dan Pulihkan Konfigurasi Dua Kali
+
+### Maksud soal dan tugas
+
+Soal terakhir menguji apakah konfigurasi **dapat dipulihkan secara konsisten** setelah dianggap hilang. Pilih tiga node (minimal satu router), kemudian lakukan pada **setiap node**:
+
+1. Simpan rule firewall dengan `iptables-save` ke file `/root/<nama>.rules`, termasuk tabel **`filter` dan `nat`**.
+2. Catat tabel routing dan jumlah baris aturan sebelum kerusakan.
+3. Hapus semua aturan `filter`, chain khusus, aturan `nat`, dan **rute statis yang ditambahkan manual**. Jangan menghapus connected route/kernel atau default route WAN dari DHCP Gendou.
+4. Pulihkan firewall memakai `iptables-restore` dan rute memakai script `.sh` yang menggunakan `ip route replace`.
+5. **Ulangi pemulihan langsung untuk kedua kalinya tanpa menghapus lagi di antaranya.** Rule dan rute seharusnya **tidak berlipat ganda**.
+6. Buktikan jumlah baris `iptables -S` serta `iptables -t nat -S` konsisten pada pemulihan 1 dan 2, isi output `diff` identik, dan fungsi jaringan kembali sesuai firewall nomor sebelumnya.
+
+**Tiga node yang benar-benar dipilih dalam konfigurasi ini:** **Gendou, Fuyutsuki, dan Shigeru** (semuanya router). Menguji tiga router memenuhi syarat minimal satu router.
+
+
+
+### Script/file yang digunakan untuk soal 20
+
+Terdapat **enam file utama**, bukan satu script nomor 20:
+
+| Router | Backup firewall hasil `iptables-save` | Script pemulihan routing |
+| --- | --- | --- |
+| Gendou | `/root/gendou.rules` | `/root/gendo-route.sh` |
+| Fuyutsuki | `/root/fuyutsuki.rules` | `/root/fuyutsuki-route.sh` |
+| Shigeru | `/root/shigeru.rules` | `/root/shigeru-route.sh` |
+
+File `.rules` merupakan **snapshot konfigurasi `iptables-save`** (bukan shell script). Isi pentingnya sesuai screenshot script pengguna:
+
+| Node | Rule `filter` yang harus kembali | Rule `nat` yang harus kembali |
+| --- | --- | --- |
+| Gendou | `INPUT DROP`, `FORWARD DROP`, mengizinkan koneksi terkait dan trafik lokal NERV sesuai rule | `POSTROUTING -s 10.90.0.0/16 -o eth0 -j MASQUERADE` |
+| Fuyutsuki | Dua `FORWARD ACCEPT` untuk pengalihan Casper → Pen-Pen dan balasannya | DNAT Casper→Zeruel menjadi Pen-Pen, SNAT sumber menjadi Fuyutsuki `10.90.4.125` |
+| Shigeru | Empat isolasi Armisael (`INPUT`, `OUTPUT`, `FORWARD` dua arah) dan chain `SHIGERU_ZONE_GUARD` | Tabel NAT kosong dari rule tambahan, tetapi **tetap harus tercakup dalam backup dan restore** |
+
+#### Script routing A — `/root/gendo-route.sh`
+
+```sh
+#!/bin/sh
+set -e
+
+# Ke Hikari
+ip route replace 10.90.2.0/24 via 10.90.4.114 dev eth2
+ip route replace 10.90.3.224/27 via 10.90.4.114 dev eth2
+ip route replace 10.90.4.128/30 via 10.90.4.114 dev eth2
+
+# Ke Yui
+ip route replace 10.90.0.0/23 via 10.90.4.118 dev eth3
+ip route replace 10.90.3.0/25 via 10.90.4.118 dev eth3
+ip route replace 10.90.4.0/27 via 10.90.4.118 dev eth3
+ip route replace 10.90.4.32/28 via 10.90.4.118 dev eth3
+ip route replace 10.90.4.108/30 via 10.90.4.118 dev eth3
+ip route replace 10.90.4.132/30 via 10.90.4.118 dev eth3
+ip route replace 10.90.4.136/30 via 10.90.4.118 dev eth3
+
+# Ke Fuyutsuki
+ip route replace 10.90.3.192/27 via 10.90.4.146 dev eth4
+ip route replace 10.90.4.56/29 via 10.90.4.146 dev eth4
+ip route replace 10.90.4.72/29 via 10.90.4.146 dev eth4
+ip route replace 10.90.4.124/30 via 10.90.4.146 dev eth4
+ip route replace 10.90.4.152/30 via 10.90.4.146 dev eth4
+
+# Ke Misato
+ip route replace 10.90.4.64/29 via 10.90.4.150 dev eth5
+
+# Ke Shigeru
+ip route replace 10.90.4.80/28 via 10.90.4.158 dev eth6
+ip route replace 10.90.4.160/30 via 10.90.4.158 dev eth6
+
+# Ke Asuka
+ip route replace 10.90.3.128/26 via 10.90.4.166 dev eth7
+ip route replace 10.90.4.48/29 via 10.90.4.166 dev eth7
+ip route replace 10.90.4.96/30 via 10.90.4.166 dev eth7
+ip route replace 10.90.4.120/30 via 10.90.4.166 dev eth7
+ip route replace 10.90.4.140/30 via 10.90.4.166 dev eth7
+
+# Ke Kaji
+ip route replace 10.90.4.100/30 via 10.90.4.170 dev eth8
+
+echo "[Gendou] Routing berhasil dipulihkan"
+ip route
+```
+
+#### Script routing B — `/root/fuyutsuki-route.sh`
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || { echo "Harus dijalankan sebagai root"; exit 1; }
+
+ip route replace default via 10.90.4.145 dev eth0
+ip route replace 10.90.3.192/27 via 10.90.4.126 dev eth2
+ip route replace 10.90.4.72/29 via 10.90.4.154 dev eth3
+
+echo "nameserver 8.8.8.8" > /etc/resolv.conf
+ip route
+```
+
+#### Script routing C — `/root/shigeru-route.sh`
+
+```sh
+#!/bin/sh
+[ "$(id -u)" = 0 ] || { echo "Harus dijalankan sebagai root"; exit 1; }
+
+ip route replace default via 10.90.4.157 dev eth0
+ip route replace 10.90.4.88/29 via 10.90.4.162 dev eth2
+
+echo "nameserver 8.8.8.8" > /etc/resolv.conf
+ip route
+```
+
+Perintah `ip route replace` membuat pemulihan **idempoten**: jalankan dua kali akan **memperbarui** rute dengan prefix yang sama, bukan menambah entri duplikat.
+
+### Langkah pengujian lengkap
+
+#### 1. Buktikan kondisi awal (sebelum “kebakaran”)
+
+Contoh di **Shigeru**:
+
+```sh
+ip route get 10.90.4.157
+ping -c 4 10.90.4.157
+ip route get 10.90.4.146
+ping -c 4 10.90.4.146
+```
+![alt text](<assets/Screenshot 2026-11-27 200747.png>)
+
+
+#### 2. Backup file firewall dan keadaan awal
+
+Di **masing-masing router**, jalankan perintah berikut dengan nama file yang **sesuai routernya**. Contoh Gendou:
+
+```sh
+cp -p /root/gendou.rules /root/gendou.rules.sebelum-ujiulang
+iptables-save > /root/gendou.rules
+grep -E '^\*|^COMMIT$' /root/gendou.rules
+iptables-restore --test < /root/gendou.rules
+echo "EXIT CODE: $?"
+
+iptables -S > /root/no20-filter-before.txt
+iptables -t nat -S > /root/no20-nat-before.txt
+ip -4 route show > /root/no20-route-before.txt
+wc -l /root/no20-filter-before.txt /root/no20-nat-before.txt /root/no20-route-before.txt
+```
+![alt text](<assets/Screenshot 2026-11-27 201207.png>)
+![alt text](<assets/Screenshot 2026-11-27 201242.png>)
+![alt text](<assets/Screenshot 2026-11-27 201307.png>)
+Di **Fuyutsuki**, ganti `gendou.rules` menjadi `fuyutsuki.rules`, di **Shigeru**, ganti menjadi `shigeru.rules`. File pembanding `no20-*.txt` memang mempunyai nama sama, tetapi tersimpan pada **node berbeda**, sehingga tidak saling menimpa.
+
+
+#### 3. Catat jumlah sebelum penghapusan
+
+Angka pembanding yang memang muncul pada hasil praktikum sebelumnya:
+
+| Router | `iptables -S` (FILTER) | `iptables -t nat -S` | `ip -4 route show` |
+| --- | ---: | ---: | ---: |
+| Gendou | **10** baris | **5** baris | **34** rute |
+| Fuyutsuki | **5** baris | **6** baris | **7** rute |
+| Shigeru | **15** baris | **4** baris | **5** rute |
+
+
+#### 4. Hapus semua rule `filter` dan `nat`
+
+**Jalankan pada Gendou, Fuyutsuki, dan Shigeru, satu per satu:**
+
+```sh
+iptables -F
+iptables -X
+iptables -t nat -F
+iptables -t nat -X
+iptables -P INPUT ACCEPT
+iptables -P FORWARD ACCEPT
+iptables -P OUTPUT ACCEPT
+
+iptables -S
+iptables -t nat -S
+iptables -S | wc -l
+iptables -t nat -S | wc -l
+```
+
+**Target keadaan kosong di setiap router:** FILTER **3 baris** (policy INPUT/FORWARD/OUTPUT), NAT **4 baris** (policy PREROUTING/INPUT/OUTPUT/POSTROUTING). Ini membuktikan rule custom serta isi NAT benar-benar bersih, bukan cuma traffic sedang tidak berjalan.
+
+#### 5. Hapus rute statis buatan sendiri
+
+**Gendou — 24 rute tambahan, jangan hapus 10 rute yang berasal dari interface/kernel/DHCP:**
+
+```sh
+ip route del 10.90.2.0/24 via 10.90.4.114 dev eth2
+ip route del 10.90.3.224/27 via 10.90.4.114 dev eth2
+ip route del 10.90.4.128/30 via 10.90.4.114 dev eth2
+ip route del 10.90.0.0/23 via 10.90.4.118 dev eth3
+ip route del 10.90.3.0/25 via 10.90.4.118 dev eth3
+ip route del 10.90.4.0/27 via 10.90.4.118 dev eth3
+ip route del 10.90.4.32/28 via 10.90.4.118 dev eth3
+ip route del 10.90.4.108/30 via 10.90.4.118 dev eth3
+ip route del 10.90.4.132/30 via 10.90.4.118 dev eth3
+ip route del 10.90.4.136/30 via 10.90.4.118 dev eth3
+ip route del 10.90.3.192/27 via 10.90.4.146 dev eth4
+ip route del 10.90.4.56/29 via 10.90.4.146 dev eth4
+ip route del 10.90.4.72/29 via 10.90.4.146 dev eth4
+ip route del 10.90.4.124/30 via 10.90.4.146 dev eth4
+ip route del 10.90.4.152/30 via 10.90.4.146 dev eth4
+ip route del 10.90.4.64/29 via 10.90.4.150 dev eth5
+ip route del 10.90.4.80/28 via 10.90.4.158 dev eth6
+ip route del 10.90.4.160/30 via 10.90.4.158 dev eth6
+ip route del 10.90.3.128/26 via 10.90.4.166 dev eth7
+ip route del 10.90.4.48/29 via 10.90.4.166 dev eth7
+ip route del 10.90.4.96/30 via 10.90.4.166 dev eth7
+ip route del 10.90.4.120/30 via 10.90.4.166 dev eth7
+ip route del 10.90.4.140/30 via 10.90.4.166 dev eth7
+ip route del 10.90.4.100/30 via 10.90.4.170 dev eth8
+
+ip -4 route show
+ip -4 route show | wc -l
+```
+
+**Fuyutsuki — 3 rute tambahan:**
+
+```sh
+ip route del default via 10.90.4.145 dev eth0
+ip route del 10.90.3.192/27 via 10.90.4.126 dev eth2
+ip route del 10.90.4.72/29 via 10.90.4.154 dev eth3
+ip -4 route show
+ip -4 route show | wc -l
+```
+
+**Shigeru — 2 rute tambahan** (langkah ini **wajib**, jika dilewatkan maka hasil tetap 5, bukan 3):
+
+```sh
+ip route del default via 10.90.4.157 dev eth0
+ip route del 10.90.4.88/29 via 10.90.4.162 dev eth2
+ip -4 route show
+ip -4 route show | wc -l
+```
+
+**Target rute tersisa setelah penghapusan:**
+
+| Router | Sebelum | Sesudah hapus rute manual |
+| --- | ---: | ---: |
+| Gendou | 34 | **10** |
+| Fuyutsuki | 7 | **4** |
+| Shigeru | 5 | **3** |
+
+Jika Shigeru masih menampilkan `default via 10.90.4.157` serta `10.90.4.88/29 via 10.90.4.162`, maka rute manual **belum dihapus**. Jangan menghapus tiga connected route yang memakai `proto kernel scope link`.
+
+#### 6. Pemulihan pertama (RESTORE 1)
+
+Di **Gendou**:
+
+```sh
+iptables-restore < /root/gendou.rules
+echo "FIREWALL RESTORE EXIT: $?"
+sh /root/gendo-route.sh
+
+iptables -S > /root/no20-filter-r1.txt
+iptables -t nat -S > /root/no20-nat-r1.txt
+ip -4 route show > /root/no20-route-r1.txt
+wc -l /root/no20-filter-r1.txt /root/no20-nat-r1.txt /root/no20-route-r1.txt
+```
+
+Di **Fuyutsuki**:
+
+```sh
+iptables-restore < /root/fuyutsuki.rules
+echo "FIREWALL RESTORE EXIT: $?"
+sh /root/fuyutsuki-route.sh
+
+iptables -S > /root/no20-filter-r1.txt
+iptables -t nat -S > /root/no20-nat-r1.txt
+ip -4 route show > /root/no20-route-r1.txt
+wc -l /root/no20-filter-r1.txt /root/no20-nat-r1.txt /root/no20-route-r1.txt
+```
+
+Di **Shigeru**:
+
+```sh
+iptables-restore < /root/shigeru.rules
+echo "FIREWALL RESTORE EXIT: $?"
+sh /root/shigeru-route.sh
+
+iptables -S > /root/no20-filter-r1.txt
+iptables -t nat -S > /root/no20-nat-r1.txt
+ip -4 route show > /root/no20-route-r1.txt
+wc -l /root/no20-filter-r1.txt /root/no20-nat-r1.txt /root/no20-route-r1.txt
+```
+
+Setiap restore harus `EXIT: 0`, jumlah rule/rute kembali menjadi angka sebelum penghapusan. Untuk memastikan identik dengan kondisi sebelum “kebakaran”, pada **masing-masing router**:
+
+```sh
+diff -u /root/no20-filter-before.txt /root/no20-filter-r1.txt
+echo "FILTER BEFORE-R1: $?"
+diff -u /root/no20-nat-before.txt /root/no20-nat-r1.txt
+echo "NAT BEFORE-R1: $?"
+diff -u /root/no20-route-before.txt /root/no20-route-r1.txt
+echo "ROUTE BEFORE-R1: $?"
+```
+
+Hasil ideal ketiganya adalah **0** (tidak ada beda). Perbedaan *metric* default DHCP Gendou setelah DHCP renew bisa menyebabkan beda rute walaupun jalur berfungsi, pada kasus demikian jelaskan sumber perubahan dan tetap buktikan rute statis buatan sendiri sama.
+
+#### 7. Pemulihan kedua (RESTORE 2) — tanpa penghapusan ulang
+
+**Gendou:**
+
+```sh
+iptables-restore < /root/gendou.rules
+echo "RESTORE 2 EXIT: $?"
+sh /root/gendo-route.sh
+iptables -S > /root/no20-filter-r2.txt
+iptables -t nat -S > /root/no20-nat-r2.txt
+ip -4 route show > /root/no20-route-r2.txt
+wc -l /root/no20-filter-r2.txt /root/no20-nat-r2.txt /root/no20-route-r2.txt
+```
+
+**Fuyutsuki:**
+
+```sh
+iptables-restore < /root/fuyutsuki.rules
+echo "RESTORE 2 EXIT: $?"
+sh /root/fuyutsuki-route.sh
+iptables -S > /root/no20-filter-r2.txt
+iptables -t nat -S > /root/no20-nat-r2.txt
+ip -4 route show > /root/no20-route-r2.txt
+wc -l /root/no20-filter-r2.txt /root/no20-nat-r2.txt /root/no20-route-r2.txt
+```
+
+**Shigeru:**
+
+```sh
+iptables-restore < /root/shigeru.rules
+echo "RESTORE 2 EXIT: $?"
+sh /root/shigeru-route.sh
+iptables -S > /root/no20-filter-r2.txt
+iptables -t nat -S > /root/no20-nat-r2.txt
+ip -4 route show > /root/no20-route-r2.txt
+wc -l /root/no20-filter-r2.txt /root/no20-nat-r2.txt /root/no20-route-r2.txt
+```
+
+**Pada masing-masing router, bandingkan RESTORE 1 dan RESTORE 2:**
+
+```sh
+diff -u /root/no20-filter-r1.txt /root/no20-filter-r2.txt
+echo "FILTER R1-R2: $?"
+diff -u /root/no20-nat-r1.txt /root/no20-nat-r2.txt
+echo "NAT R1-R2: $?"
+diff -u /root/no20-route-r1.txt /root/no20-route-r2.txt
+echo "ROUTE R1-R2: $?"
+```
+
+**Target ketiga hasil `diff`: `0`**, dan tidak ada baris tambahan/duplikat sesudah restore kedua.
+
+| Router | Filter R1/R2 | NAT R1/R2 | Route R1/R2 | `diff` ketiganya |
+| --- | ---: | ---: | ---: | --- |
+| Gendou | 10 / 10 | 5 / 5 | 34 / 34 | `0`, `0`, `0` |
+| Fuyutsuki | 5 / 5 | 6 / 6 | 7 / 7 | `0`, `0`, `0` |
+| Shigeru | 15 / 15 | 4 / 4 | 5 / 5 | `0`, `0`, `0` |
+
+#### 8. Buktikan masing-masing node kembali berfungsi
+
+**Gendou** — jalur ke router bawah dan arah subnet tujuan:
+
+```sh
+ping -c 4 10.90.4.146
+ping -c 4 10.90.4.158
+ip route get 10.90.3.195
+ip route get 10.90.4.82
+ping -c 4 10.90.3.195
+ping -c 4 10.90.4.82
+```
+
+**Fuyutsuki** — tiga tetangga dan Pen-Pen:
+
+```sh
+ping -c 4 10.90.4.145
+ping -c 4 10.90.4.126
+ping -c 4 10.90.4.154
+ip route get 10.90.3.195
+ping -c 4 10.90.3.195
+```
+
+**Shigeru** — next-hop dan end-to-end:
+
+```sh
+ping -c 4 10.90.4.157
+ping -c 4 10.90.4.162
+ip route get 10.90.4.88
+ping -c 4 10.90.3.195
+iptables -vnL SHIGERU_ZONE_GUARD --line-numbers
+```
+
+### Hasil yang diharapkan
+
+- **Gendou:** dapat ping Fuyutsuki, Shigeru, dan Pen-Pen, NAT `MASQUERADE` kembali pada `iptables -t nat -S`. Ping Gendou → Zeruel (`.82`) **boleh gagal** karena memang diblokir sesuai kebijakan zona Shigeru pada **soal 18**. Itu bukan kegagalan pemulihan.
+- **Fuyutsuki:** dapat ping Gendou `.145`, Maya `.126`, Toji `.154`, dan Pen-Pen `.195`, DNAT/SNAT nomor 17 kembali terbaca.
+- **Shigeru:** dapat ping Gendou `.157`, Makoto `.162`, dan tujuan Pen-Pen, chain `SHIGERU_ZONE_GUARD` serta isolasi Armisael masih terpasang. Counter `DROP` zona dapat bertambah setelah Gendou menguji ping ke Zeruel.
+- **Ketiga router:** hasil R1 dan R2 identik, tidak ada duplikasi rule/rute, dan fungsi pengamanan yang memang sengaja memblokir trafik tetap berlaku.
+
+**Analisis:** `iptables-restore` secara default memulihkan konfigurasi tabel dari snapshot, sementara `ip route replace` tidak menduplikasi rute. Itulah dasar sifat *idempotent* yang diminta soal. Membandingkan hanya jumlah baris **belum cukup** untuk membuktikan identik, `diff -u` dan pengujian konektivitas menutup kekurangan itu.
+
+### Dokumentasi no 20 (semua dimasukin...banyak...)
+![alt text](<assets/Screenshot 2026-11-27 201213.png>)
+![alt text](<assets/Screenshot 2026-11-27 201242-1.png>)
+![alt text](<assets/Screenshot 2026-11-27 201307-1.png>)
+![alt text](<assets/Screenshot 2026-11-27 201517-1.png>)
+![alt text](<assets/Screenshot 2026-11-27 201722.png>)
+![alt text](<assets/Screenshot 2026-11-27 201736.png>)
+![alt text](<assets/Screenshot 2026-11-27 201754.png>)
+![alt text](<assets/Screenshot 2026-11-27 201927.png>)
+![alt text](<assets/Screenshot 2026-11-27 201951.png>)
+![alt text](<assets/Screenshot 2026-11-27 202013.png>)
+![alt text](<assets/Screenshot 2026-11-27 202208.png>)
+![alt text](<assets/Screenshot 2026-11-27 202221.png>)
+![alt text](<assets/Screenshot 2026-11-27 202240.png>)
+![alt text](<assets/Screenshot 2026-11-27 202459.png>)
+![alt text](<assets/Screenshot 2026-11-27 202509.png>)
+![alt text](<assets/Screenshot 2026-11-27 202519.png>)
+![alt text](<assets/Screenshot 2026-11-27 202550.png>)
+![alt text](<assets/Screenshot 2026-11-27 202618.png>)
+![alt text](<assets/Screenshot 2026-11-27 202647.png>)
+![alt text](<assets/Screenshot 2026-11-27 202813.png>)
+![alt text](<assets/Screenshot 2026-11-27 202826.png>)
+![alt text](<assets/Screenshot 2026-11-27 202836.png>)
+![alt text](<assets/Screenshot 2026-11-27 202908.png>)
+![alt text](<assets/Screenshot 2026-11-27 202930.png>)
+![alt text](<assets/Screenshot 2026-11-27 202947.png>)
+![alt text](<assets/Screenshot 2026-11-27 203059.png>)
+![alt text](<assets/Screenshot 2026-11-27 203136.png>)
+![alt text](<assets/Screenshot 2026-11-27 203214.png>)
+![alt text](<assets/Screenshot 2026-11-27 203405.png>)
+![alt text](<assets/Screenshot 2026-11-27 203416.png>)
+![alt text](<assets/Screenshot 2026-11-27 203427.png>)
+![alt text](<assets/Screenshot 2026-11-27 203620.png>)
+![alt text](<assets/Screenshot 2026-11-27 203636.png>)
+![alt text](<assets/Screenshot 2026-11-27 203653.png>)
+![alt text](<assets/Screenshot 2026-11-27 203753.png>)
+![alt text](<assets/Screenshot 2026-11-27 203814.png>)
+![alt text](<assets/Screenshot 2026-11-27 203827.png>)
+![alt text](<assets/Screenshot 2026-11-27 204115.png>)
+![alt text](<assets/Screenshot 2026-11-27 204123.png>)
+![alt text](<assets/Screenshot 2026-11-27 204132.png>)
+![alt text](<assets/Screenshot 2026-11-27 204452.png>)
+![alt text](<assets/Screenshot 2026-11-27 204500.png>)
+![alt text](<assets/Screenshot 2026-11-27 204508.png>)
+![alt text](<assets/Screenshot 2026-11-27 204713.png>)
+
+
+---
+---
+
+## REVISI DEMO YANG GAGAL
+
+### 19. Tadi no 19 gagal zeruel ke lilith lewat nc
+Gagal dikarenakan listener di lilith belum aktif.
+jadi caranya, aktifin dulu listener dililit
+![alt text](<assets/Screenshot 2026-11-30 174953.png>)
+``` bash
+nc -l -p 9000 >> /tmp/no19-lilith.log
+```
+![alt text](<assets/Screenshot 2026-11-30 175311.png>)
+
+buka kembali terminal zeruel
+```bash
+printf 'ZERUEL-TO-LILITH-NO19\n' | nc -v -w 3 10.90.4.74 9000
+echo "EXIT CODE: $?"
+```
+![alt text](<assets/Screenshot 2026-11-30 175323.png>)
+
+balik ke lilith, ctrl+c terus cek lagi dililith
+```bash
+cat /tmp/no19-lilith.log
+```
+![alt text](<assets/Screenshot 2026-11-30 175330.png>)
+
+
+### 20. Tadi no 20 gagal hapus di shigeru..harusnya setelah dihapus jadi 3 tapi masih 5
+![alt text](<assets/Screenshot 2026-11-30 175705.png>)
+
+lupa jalanin ini dishigeru 
+```bash
+ip route del default via 10.90.4.157 dev eth0
+ip route del 10.90.4.88/29 via 10.90.4.162 dev eth2
+```
+periksa lagi
+```bash
+ip -4 route show
+ip -4 route show | wc -l
+```
+![alt text](<assets/Screenshot 2026-11-30 175813.png>)
